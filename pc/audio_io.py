@@ -5,7 +5,7 @@ import time
 import numpy as np
 import sounddevice as sd
 
-from acoustics import FS
+from acoustics import FS, PEAK_LOOKAHEAD
 
 
 class CaptureGap(Exception):
@@ -79,7 +79,7 @@ class AnchorAudio:
     def find(self, detector, first, last, deadline, cancel):
         """Allow each candidate its complete chirp and a small guard for peak selection."""
         cursor, last = max(0, int(first)), int(last)
-        guard = 96
+        guard = PEAK_LOOKAHEAD
         while cursor <= last and time.monotonic() < deadline:
             if cancel.is_set():
                 raise InterruptedError('测距已停止')

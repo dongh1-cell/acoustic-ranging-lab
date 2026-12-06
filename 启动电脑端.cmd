@@ -1,8 +1,7 @@
 @echo off
 setlocal
 cd /d "%~dp0"
-set "RANGE_PY=%~dp0..\.venv\Scripts\python.exe"
-if not exist "%RANGE_PY%" set "RANGE_PY=%~dp0.venv\Scripts\python.exe"
+set "RANGE_PY=%~dp0.venv\Scripts\python.exe"
 if not exist "%RANGE_PY%" (
     python -m venv ".venv"
     if errorlevel 1 goto failed

@@ -29,6 +29,7 @@ internal class TargetClient(private val ui: MainActivity) {
     private var writer: Thread?=null
     private var sessionStart=0L          // owned by the UI thread
     private var displayed=0             // owned by the UI thread
+    private val displayedSlots = HashSet<Pair<Int, Int>>() // owned by the UI thread
     private fun now()=SystemClock.elapsedRealtimeNanos()
     private fun post(action:()->Unit) { ui.runOnUiThread { if(ui.client===this) action() } }
     private fun send(type: String,vararg fields: Pair<String,Any?>) {
@@ -83,6 +84,7 @@ internal class TargetClient(private val ui: MainActivity) {
         selectedSource=source
         sessionStart=now()
         displayed=0
+        displayedSlots.clear()
         send("start","mode" to mode,"source" to source)
     }
     @Synchronized fun stop() {
@@ -119,7 +121,8 @@ internal class TargetClient(private val ui: MainActivity) {
                     val limit=SystemClock.elapsedRealtime()+2200
                     while(audio.mark()<FS/12 && active(id,token) && SystemClock.elapsedRealtime()<limit) Thread.sleep(8)
                     check(audio.mark()>=FS/12) {"手机没有收到麦克风样本"}
-                    if(active(id,token)) send("started","sid" to id,"source" to audio.sourceName)
+                    if(active(id,token)) send("started","sid" to id,"source" to audio.sourceName,
+                        "buffer_frames" to audio.recordingBufferFrames,"variable_track_step" to true)
                 } catch(e:Exception){
                     if(active(id,token)) send("fault","sid" to id,"reason" to (e.message?:"手机音频初始化失败"))
                 }
@@ -136,7 +139,14 @@ internal class TargetClient(private val ui: MainActivity) {
                     if(!active(id,token)) return@execute
                     try {
                         if(type=="arm") measure(audio,id,r,token)
-                        else follow(audio,id,r,m.getInt("count").coerceIn(1,128),token)
+                        else {
+                            val step = if (m.has("step")) m.opt("step") else STEP
+                            require(step is Int && (step == STEP || step == 1920)) {
+                                "不支持的追踪脉冲间隔"
+                            }
+                            follow(audio,id,r,m.getInt("count").coerceIn(1,256),token,
+                                m.optBoolean("allow_single_miss", false),step)
+                        }
                     } catch(_:CancellationException) {}
                     catch(e:Exception){if(active(id,token)) send("fault","sid" to id,"reason" to (e.message?:"手机音频错误"))}
                 }
@@ -149,6 +159,7 @@ internal class TargetClient(private val ui: MainActivity) {
                 val k=m.optInt("k",-1)
                 val currentMode=mode
                 post {
+                    if (valid && !displayedSlots.add(r to k)) return@post
                     val elapsed=((now()-sessionStart)/1e9).coerceAtLeast(.001)
                     if(valid) displayed++
                     val hz=displayed/elapsed
@@ -173,9 +184,21 @@ internal class TargetClient(private val ui: MainActivity) {
             }
         }
     }
-    private fun active(id: String, token: Long)=!closed && !stopping && sid==id && epoch.get()==token
+    private fun active(id: String, token: Long) =
+        // Returns true only when this exact session (id) and dispatch token are still live.
+        // The token is incremented on every new arm/track_arm command and on stop/disconnect,
+        // so a stale DSP task running from a previous round exits cleanly without sending
+        // stale results to the PC.
+        !closed && !stopping && sid==id && epoch.get()==token
 
     private fun measure(a: Sound,id:String,r:Int,token:Long) {
+        // Double-ended ranging protocol (one round):
+        //   1. Send "ready" to PC; PC plays an up-chirp.
+        //   2. Detect the up-chirp arrival time (b_up / t_B1).
+        //   3. Immediately play a down-chirp reply (b_down / t_B2).
+        //   4. Send both timestamps to PC in a "target" message.
+        //   PC detects its own reply and computes:
+        //     D = c/2 × [(t_A3−t_A1) − (t_B3−t_B1)] + (d_AA+d_BB)/2
         val first=a.mark()
         val gaps=a.gaps
         val live={active(id,token)}
@@ -201,23 +224,43 @@ internal class TargetClient(private val ui: MainActivity) {
             "snr" to up?.let{remoteSnr(samples,first,it.sample,a.up.n)},"pcm" to pcm)
     }
 
-    private fun follow(a: Sound,id:String,r:Int,count:Int,token:Long) {
+    private fun follow(a: Sound,id:String,r:Int,count:Int,token:Long,allowSingleMiss: Boolean,step: Int) {
+        // High-rate tracking protocol:
+        //   PC plays a burst of `count` short pulses separated by the agreed sample step.
+        //   Phone reports each pulse arrival sample to PC via "pulse" messages.
+        //   PC computes distance deltas from arrival-time changes on both sides.
+        //   `origin` is updated each pulse so the search window tracks motion and
+        //   sample-clock drift between the two devices.
+        //   A single isolated missed pulse is tolerated (allowSingleMiss); two
+        //   consecutive misses cause the protocol to abort and re-acquire via _absolute.
         val first=a.mark();val gaps=a.gaps
         val live={active(id,token)}
-        send("track_ready","sid" to id,"r" to r)
+        send("track_ready","sid" to id,"r" to r,"step" to step)
         var origin=0.0
+        var previousMiss = false
         for(k in 0 until count) {
             val template=if(k==0) a.sync else if(CODE[k%CODE.length]=='1') a.fastUp else a.fastDown
-            val center=(origin+k*STEP).toLong()
-            val lo=if(k==0) first else center-410
-            val hi=if(k==0) first+FS*9/10 else center+410
-            val p=a.find(template,lo,hi,if(k==0) 1050 else 180,live)
-            if(p==null || a.gaps!=gaps) {
-                send("lost","sid" to id,"r" to r,"k" to k,"reason" to "手机追踪缺峰或采音中断")
+            val center=(origin+k*step).toLong()
+            val lo=if(k==0) first else center-330
+            val hi=if(k==0) first+FS*9/10 else center+330
+            val p=a.find(template,lo,hi,if(k==0) 1050 else 150,live)
+            if (!live()) return
+            if (a.gaps != gaps) {
+                send("lost","sid" to id,"r" to r,"k" to k,"reason" to "手机追踪采音中断")
                 return
             }
+            if (p == null) {
+                val recoverable = allowSingleMiss && k > 0 && !previousMiss
+                val reason = if (k == 0) "手机未找到追踪同步声" else "手机未找到追踪脉冲"
+                send("lost","sid" to id,"r" to r,"k" to k,"reason" to reason,
+                    "recoverable" to recoverable)
+                if (!recoverable) return
+                previousMiss = true
+                continue
+            }
+            previousMiss = false
             if(k==0) origin=p.sample
-            else origin=p.sample-k*STEP  // local window follows motion and sample-clock drift
+            else origin=p.sample-k*step  // local window follows motion and sample-clock drift
             send("pulse","sid" to id,"r" to r,"k" to k,"sample" to p.sample,"q" to p.score)
         }
     }

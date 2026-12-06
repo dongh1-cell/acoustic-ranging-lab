@@ -3,7 +3,9 @@ package cn.iot.acoustic
 import kotlin.math.*
 
 internal const val FS = 48000
-internal const val STEP = 1920
+// 32 ms per tracking pulse (matches PC TRACK_STEP = 1536).
+internal const val STEP = 1536
+internal const val PEAK_LOOKAHEAD = 240
 internal const val CODE = "1101000111010110010000111110100"
 internal data class Peak(val sample: Double, val score: Double)
 
@@ -53,8 +55,14 @@ internal class Chirp(ms: Int, up: Boolean, low: Double, high: Double) {
             mag[k]=m; score[k]=q
             top=max(top,m)
         }
+        val lastStrong = (count-2 downTo 1).firstOrNull { j ->
+            score[j] >= .8 && mag[j] > mag[j-1] && mag[j] >= mag[j+1]
+        } ?: -1
         for (j in 1 until count-1) {
-            if (mag[j]<max(50.0,top*.24) || score[j]<.34 ||
+            // An earlier direct path may share its energy window with a stronger echo.
+            val minScore = if (j < lastStrong) .25 else .34
+            val coarseScore = if (j < lastStrong) .23 else .34
+            if (mag[j]<max(50.0,top*.24) || score[j]<coarseScore ||
                 mag[j]<=mag[j-1] || mag[j]<mag[j+1]) continue
             var best=j*4
             var peak=mag[j]
@@ -66,7 +74,9 @@ internal class Chirp(ms: Int, up: Boolean, low: Double, high: Double) {
             val h=correlation(best+1,false).first
             val curvature=l-2*peak+h
             val offset=if (curvature<0) (.5*(l-h)/curvature).coerceIn(-.5,.5) else 0.0
-            return Peak(first.toDouble()+best+offset,correlation(best,true).second.coerceAtMost(1.0))
+            val quality = correlation(best, true).second
+            if (j < lastStrong && quality < minScore) continue
+            return Peak(first.toDouble()+best+offset,quality.coerceAtMost(1.0))
         }
         return null
     }

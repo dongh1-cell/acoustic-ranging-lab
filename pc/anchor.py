@@ -16,7 +16,7 @@ from PySide6.QtCore import QAbstractListModel, QModelIndex, QObject, Property, Q
 from PySide6.QtGui import QDesktopServices, QGuiApplication
 from PySide6.QtQml import QQmlApplicationEngine
 
-from acoustics import FS
+from acoustics import FS, TRACK_INTERVALS_MS
 from records import ROOT
 from service import AnchorServer, PORT
 
@@ -24,6 +24,7 @@ MODE_LABELS = {'pilot': '1 米联调', 'range': '连续测距', 'track': '快速
 OPTIONS = {
     'route': ('左声道', '右声道', '双声道'),
     'ms': ('20', '10'),
+    'track_interval_ms': tuple(str(ms) for ms in TRACK_INTERVALS_MS),
     'gain': ('0.40', '0.20', '0.60'),
     'orientation': ('正对', '侧对', '背对', '移动'),
 }
@@ -310,12 +311,13 @@ class AnchorController(QObject):
         sd.check_output_settings(device=output_device, channels=channels, samplerate=FS, dtype='float32')
         for key, choices in OPTIONS.items():
             if data.get(key) not in choices:
-                raise ValueError('请核对声道、时长、增益和朝向')
+                raise ValueError('请核对声道、时长、追踪间隔、增益和朝向')
         cfg = dict(
             input=input_device, output=output_device, input_name=data['input'], output_name=data['output'],
             local_a=a / 100, local_b=b / 100, truth=truth,
             geometry_measured=bool(data['a'].strip() and data['b'].strip()),
             orientation=data['orientation'], ms=int(data['ms']), gain=float(data['gain']), route=data['route'],
+            track_interval_ms=int(data['track_interval_ms']),
         )
         self.settings_path.parent.mkdir(parents=True, exist_ok=True)
         self.settings_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8')

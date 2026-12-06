@@ -19,6 +19,7 @@ Rectangle {
             b: targetSize.value,
             route: channel.selection,
             ms: duration.selection,
+            track_interval_ms: trackInterval.selection,
             gain: gain.selection,
             truth: reference.value,
             orientation: orientation.selection
@@ -169,6 +170,14 @@ Rectangle {
                 initial: pane.controller.initialSettings.orientation
                 Layout.fillWidth: true
             }
+            SelectField {
+                id: trackInterval
+                label: "追踪脉冲间隔 (ms)"
+                choices: ["32", "40"]
+                initial: pane.controller.initialSettings.track_interval_ms
+                Layout.fillWidth: true
+                Layout.columnSpan: 2
+            }
             NumberField {
                 id: reference
                 theme: pane.theme
@@ -181,7 +190,7 @@ Rectangle {
         }
 
         Label {
-            text: "机身声路留空按 0 cm。十轮模式的参考距离为 1 m。"
+            text: "机身声路是同一台设备从扬声器出声口到麦克风的直线，留空按 0 cm。测距会加上两栏长度之和的一半。卷尺实距是两条跨设备声路的平均值。十轮模式仅在参考值留空时按 1 m 算误差。"
             font.family: pane.theme.textFont
             font.pixelSize: 11
             wrapMode: Text.Wrap

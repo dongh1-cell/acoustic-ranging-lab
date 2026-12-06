@@ -1,7 +1,20 @@
+"""Persist per-round measurements, phone display receipts, and session summaries.
+
+Each session gets its own directory under sessions/.  Three files are written:
+  rounds.csv        — one row per measurement attempt (absolute or tracking pulse)
+  phone_updates.csv — receipt timestamps from the phone's "shown" acknowledgement;
+                      used to compute effective Hz as seen by the phone UI
+  settings.json     — device, signal, and geometry config for the session
+  summary.json      — written at close: attempt/valid counts, mean error, Hz
+
+The pending_receipts set ensures each (round, slot) pair is counted at most once
+even if the phone sends a duplicate "shown" message due to retransmission.
+"""
 import base64
 import csv
 from datetime import datetime
 import json
+import math
 from pathlib import Path
 import threading
 import wave
@@ -10,8 +23,8 @@ import numpy as np
 from acoustics import FS
 
 ROOT = Path(__file__).resolve().parent.parent
-FIELDS = ('round','slot','kind','valid','reason','distance_m','truth_m','error_m','a_up','a_down',
-          'b_up','b_down','a_score','a_reply_score','b_score','b_reply_score','a_remote_snr_db',
+FIELDS = ('round','slot','kind','valid','reason','distance_m','candidate_distance_m','truth_m','error_m','a_up','a_down',
+          'b_up','b_down','a_track_expected','reply_window_ms','a_score','a_reply_score','b_score','b_reply_score','a_remote_snr_db',
           'b_remote_snr_db','a_wav_start','b_wav_start','pc_elapsed_s')
 
 
@@ -38,6 +51,7 @@ class Records:
         self.last_elapsed = 0.
         self.received = 0
         self.rows = []
+        self.pending_receipts = set()
         self.save_config()
 
     def save_config(self):
@@ -46,16 +60,26 @@ class Records:
     def add(self, row):
         self.writer.writerow({k:row.get(k, '') for k in FIELDS})
         self.csv.flush()
-        self.rows.append(row.copy())
+        with self.lock:
+            self.rows.append(row.copy())
+            if row.get('valid'):
+                self.pending_receipts.add((row['round'], row['slot']))
 
     def receipt(self, msg):
+        key = (msg.get('r'), msg.get('k', -1))
+        elapsed = msg.get('elapsed')
+        if not isinstance(elapsed, (int, float)) or not math.isfinite(elapsed):
+            return None
         with self.lock:
-            if self.receipts.closed:
-                return
-            self.receipt_writer.writerow([msg['r'],msg.get('k',-1),msg['elapsed'],msg['hz']])
-            self.receipts.flush()
+            if self.receipts.closed or key not in self.pending_receipts or elapsed <= self.last_elapsed:
+                return None
+            self.pending_receipts.remove(key)
             self.received += 1
-            self.last_elapsed = float(msg['elapsed'])
+            self.last_elapsed = elapsed
+            hz = self.received / elapsed
+            self.receipt_writer.writerow([*key, elapsed, hz])
+            self.receipts.flush()
+            return hz
 
     def save_audio(self, r, a_raw, b_message):
         name = f'{r:02d}'

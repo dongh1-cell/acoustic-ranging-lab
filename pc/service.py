@@ -9,7 +9,8 @@ import time
 import uuid
 
 import numpy as np
-from acoustics import FS, SPEED, TRACK_STEP, TRACK_COUNT, TRACK_CODE, Detector, absolute, tracked, track_burst, snr_db
+from acoustics import (FS, SPEED, TRACK_INTERVALS_MS, TRACK_STEP, TRACK_COUNT, TRACK_CODE,
+                       Detector, absolute, tracked, track_burst, snr_db)
 from audio_io import AnchorAudio, CaptureGap
 from records import ROOT, Records
 
@@ -17,6 +18,17 @@ PORT = 48765
 MODES = ('pilot','range','track')
 HEARTBEAT_INTERVAL = 3
 PEER_TIMEOUT = 12
+TRACK_ANCHOR_RADIUS = FS // 2000  # 0.5 ms on each side of the local expected peak
+
+
+def motion_margin(sample, previous_sample):
+    elapsed = max(0., (sample - previous_sample) / FS)
+    return .15 + 5 * elapsed
+
+
+def plausible_motion(distance, sample, previous_fix):
+    previous_distance, previous_sample = previous_fix
+    return abs(distance - previous_distance) <= motion_margin(sample, previous_sample)
 
 
 class Peer:
@@ -54,8 +66,9 @@ class Peer:
                     elif typ=='shown':
                         log=self.server.log
                         if log and msg.get('sid')==self.server.sid:
-                            log.receipt(msg)
-                            self.server.notify('fps', float(msg['hz']))
+                            hz = log.receipt(msg)
+                            if hz is not None:
+                                self.server.notify('fps', hz)
                     else:
                         self.q.put_nowait(msg)
         except (OSError,ValueError,TypeError,KeyError,queue.Full):
@@ -192,7 +205,11 @@ class AnchorServer:
             return
         cfg=dict(self.config)
         cfg.update(device=device,mic_source=str(req.get('source','auto'))[:32])
-        if mode=='pilot':
+        interval_ms = cfg.pop('track_interval_ms', TRACK_INTERVALS_MS[0])
+        if mode == 'track':
+            cfg.update(track_interval_ms=interval_ms, track_count=TRACK_COUNT,
+                       track_anchor_window_samples=TRACK_ANCHOR_RADIUS)
+        if mode == 'pilot' and cfg['truth'] is None:
             cfg['truth']=1.
         self.cancel.clear()
         self.sid=uuid.uuid4().hex
@@ -212,6 +229,9 @@ class AnchorServer:
             p.send('begin',sid=sid,mode=mode,ms=cfg['ms'],gain=cfg['gain'],fs=FS)
             announced=True
             started=p.recv(('started',),8,sid)
+            if (mode == 'track' and interval_ms != TRACK_INTERVALS_MS[0]
+                    and started.get('variable_track_step') is not True):
+                raise ValueError('40 ms 追踪需要手机安装声波测距 1.5 或更新版本')
             # PortAudio device numbers can change when a Bluetooth headset connects.
             routes=[str(cfg.get(k+'_name',cfg[k])).split(' · ',1)[-1] for k in ('input','output')]
             key=json.dumps([device,started.get('source'),*routes,cfg['route']],ensure_ascii=False)
@@ -223,18 +243,29 @@ class AnchorServer:
             except (OSError,ValueError,KeyError):
                 pass
             log.config.update(actual_phone_source=started.get('source'), ratio=ratio)
+            if 'buffer_frames' in started:
+                log.config['phone_recording_buffer_frames'] = started['buffer_frames']
             log.save_config()
             self.notify('state',mode)
-            time.sleep(.16)
             up,down=Detector(cfg['ms'],True),Detector(cfg['ms'],False)
+            # The short chirp needs a separately validated in-band threshold.
+            reply_fallback = Detector(20, False, passband=(3200, 8800)) if cfg['ms'] == 20 else None
+            if not self.cancel.wait(.12):
+                # The phone is already recording. Let the audio paths settle before arming round 1.
+                audio.play(up.cos * cfg['gain'], guard=.030)
+                log.config['startup_warmup'] = {'chirp_ms': cfg['ms'], 'wait_ms': 200}
+                log.save_config()
+                self.cancel.wait(.20)
             r=0
+            previous_fix = None
             while not self.cancel.is_set() and (mode!='pilot' or r<10):
                 r+=1
                 start=time.monotonic()
-                value=self._absolute(p,audio,log,cfg,mode,sid,r,ratio,up,down)
+                value=self._absolute(p,audio,log,cfg,mode,sid,r,ratio,up,down,reply_fallback,
+                                     previous_fix=previous_fix)
                 if mode=='track' and value is not None and not self.cancel.is_set():
-                    self._tracking(p,audio,log,cfg,sid,r,ratio,value)
-                period=.65 if mode=='pilot' else .25
+                    previous_fix = self._tracking(p,audio,log,cfg,sid,r,ratio,value)
+                period=.55 if mode=='pilot' else .18  # minimum gap; if the round takes longer, next starts immediately
                 if mode!='pilot' or r<10:
                     self.cancel.wait(max(0,period-(time.monotonic()-start)))
             if self.cancel.is_set():
@@ -284,7 +315,7 @@ class AnchorServer:
                 self.log=None
                 self.sid=''
 
-    def _absolute(self,p,audio,log,cfg,mode,sid,r,ratio,up,down):
+    def _absolute(self,p,audio,log,cfg,mode,sid,r,ratio,up,down,reply_fallback,*,previous_fix=None):
         mark=audio.mark()
         gap=audio.gaps
         row=dict(round=r,slot=-1,kind='absolute',valid=False,truth_m=cfg['truth'],a_wav_start=mark)
@@ -293,7 +324,7 @@ class AnchorServer:
         try:
             p.send('arm',sid=sid,r=r)
             p.recv(('ready',),2,sid,r)
-            emit=audio.play(up.cos*cfg['gain'],guard=.045)
+            emit=audio.play(up.cos*cfg['gain'],guard=.030)
             a0=audio.find(up,emit-96,emit+FS*.42,time.monotonic()+.85,self.cancel)
             if a0:
                 row.update(a_up=a0.sample,a_score=a0.score)
@@ -308,15 +339,31 @@ class AnchorServer:
             if not (0 < b1-b0 < FS*1.4):
                 raise ValueError('手机应答间隔异常')
             predicted=a0.sample+ratio*(b1-b0)-FS*(cfg['local_a']+cfg['local_b'])/SPEED
-            a1=audio.find(down,predicted-FS*.003,predicted+FS*.155,time.monotonic()+.65,self.cancel)
+            lo, hi = predicted - FS*.003, predicted + FS*.155
+            if previous_fix is not None:
+                previous_distance, previous_sample = previous_fix
+                margin = motion_margin(a0.sample, previous_sample)
+                roundtrip_samples_per_m = 2 * FS / SPEED
+                # Give the peak finder neighboring samples at the physical search boundaries.
+                lo = max(lo, predicted + max(0., previous_distance - margin)*roundtrip_samples_per_m - 2)
+                hi = min(hi, predicted + min(26., previous_distance + margin)*roundtrip_samples_per_m + 2)
+            row['reply_window_ms'] = (hi - lo) * 1000 / FS
+            a1 = audio.find(down, lo, hi, time.monotonic()+.65, self.cancel)
+            if not a1 and reply_fallback is not None:
+                a1 = audio.find(reply_fallback, lo, hi, time.monotonic()+.10, self.cancel)
             if not a1:
-                raise ValueError('电脑未找到手机下扫声')
+                reason = ('重新定距未在预期时窗找到手机下扫声' if previous_fix is not None
+                          else '电脑未找到手机下扫声')
+                raise ValueError(reason)
             row.update(a_down=a1.sample,a_reply_score=a1.score)
             dist=absolute(a0.sample,a1.sample,b0,b1,cfg['local_a'],cfg['local_b'],ratio)
             if audio.gaps!=gap:
                 raise CaptureGap('电脑音频缓冲中断')
             if not math.isfinite(dist) or not 0<=dist<=26:
                 raise ValueError('测距超出 0–26 m 搜索范围')
+            if previous_fix is not None and not plausible_motion(dist, a0.sample, previous_fix):
+                row['candidate_distance_m'] = dist
+                raise ValueError('重新定距读数跳变，重测')
             row.update(valid=True,distance_m=dist)
             base=(dist,a0.sample,b0)
         except (ValueError,TimeoutError,CaptureGap) as e:
@@ -344,39 +391,96 @@ class AnchorServer:
 
     def _tracking(self,p,audio,log,cfg,sid,r,ratio,base):
         distance,a0,b0=base
-        previous_distance,previous_sample=distance,a0
+        previous_fix = (distance, a0)
         detectors={bit:Detector(8,bit=='1') for bit in '01'}
         sync=Detector(16,True,(2800,3800))
-        p.send('track_arm',sid=sid,r=r,count=TRACK_COUNT)
+        step = FS * cfg.get('track_interval_ms', TRACK_INTERVALS_MS[0]) // 1000
+        p.send('track_arm',sid=sid,r=r,count=TRACK_COUNT,step=step,allow_single_miss=True)
         origin=None
+        local_offsets = {}
+        locked_chirps = set()
         gaps=audio.gaps
+        missed_previous = False
         k=0
         try:
-            p.recv(('track_ready',),2,sid,r)
-            mark=audio.play(track_burst(cfg['gain']),guard=.06)
+            ready = p.recv(('track_ready',),2,sid,r)
+            if ready.get('step', TRACK_STEP) != step:
+                raise RuntimeError('手机与电脑的追踪脉冲间隔不一致')
+            mark=audio.play(track_burst(cfg['gain'],step),guard=.04)
             for k in range(TRACK_COUNT):
                 m=p.recv(('pulse','lost'),1.1,sid,r,k)
                 row=dict(round=r,slot=k,kind='track',valid=False,truth_m=cfg['truth'])
-                if m['t']=='lost':
-                    row['reason']=str(m.get('reason','手机追踪丢失'))
+                bit = TRACK_CODE[k % len(TRACK_CODE)] if k else None
+                expected = None
+                peak = None
+                if m['t'] == 'pulse':
+                    row.update(b_up=m['sample'], b_score=m['q'])
+                    if audio.gaps == gaps:
+                        offset = k * step
+                        template = sync if bit is None else detectors[bit]
+                        deadline = time.monotonic() + .45
+                        # The anchor speaker and mic are fixed. Track each chirp's local delay separately.
+                        if bit in local_offsets:
+                            expected = local_offsets[bit] + offset
+                            row['a_track_expected'] = expected
+                            peak = audio.find(template, expected - TRACK_ANCHOR_RADIUS,
+                                              expected + TRACK_ANCHOR_RADIUS, deadline, self.cancel)
+                        if peak is None and bit not in locked_chirps:
+                            # A single initial match is tentative, so it cannot lock in a wrong phase.
+                            nominal = mark if origin is None else origin + offset
+                            lo,hi = (mark-32,mark+.42*FS) if origin is None else (nominal-360,nominal+360)
+                            peak = audio.find(template, lo, hi, deadline, self.cancel)
+                    if peak is not None:
+                        row.update(a_up=peak.sample, a_score=peak.score)
+                may_skip = False
+                if audio.gaps != gaps:
+                    row['reason'] = '电脑追踪录音缓冲中断'
+                elif m['t'] == 'lost':
+                    row['reason'] = str(m.get('reason','手机追踪丢失'))
+                    may_skip = origin is not None and m.get('recoverable') is True
+                elif peak is None:
+                    row['reason'] = '电脑未找到追踪扫频'
+                    may_skip = origin is not None
                 else:
-                    nominal=mark if origin is None else origin+k*TRACK_STEP
-                    lo,hi=(mark-32,mark+.42*FS) if origin is None else (nominal-360,nominal+360)
-                    template=sync if k==0 else detectors[TRACK_CODE[k%len(TRACK_CODE)]]
-                    peak=audio.find(template,lo,hi,time.monotonic()+.45,self.cancel)
-                    if peak and audio.gaps==gaps:
-                        if origin is None:
-                            origin=peak.sample
-                        value=tracked(distance,peak.sample,float(m['sample']),a0,b0,ratio)
-                        elapsed=max(0,(peak.sample-previous_sample)/FS)
-                        if math.isfinite(value) and 0<=value<=26 and abs(value-previous_distance)<=.15+5*elapsed:
-                            row.update(valid=True,distance_m=value,a_up=peak.sample,b_up=m['sample'],
-                                       a_score=peak.score,b_score=m['q'])
-                            previous_distance,previous_sample=value,peak.sample
-                    if not row['valid']:
-                        row['reason']='追踪缺峰、缓冲中断或距离跳变'
+                    if origin is None:
+                        origin=peak.sample
+                    b_sample = float(m['sample'])
+                    value = tracked(distance, peak.sample, b_sample, a0, b0, ratio)
+                    if (bit is not None and expected is None and math.isfinite(value)
+                            and not plausible_motion(value, peak.sample, previous_fix)):
+                        # Retry a new chirp direction near the last good distance before skipping it.
+                        hint = a0 + ratio*(b_sample-b0) - (previous_fix[0]-distance)*FS/SPEED
+                        nominal = origin + offset
+                        lo = max(nominal - 360, hint - TRACK_ANCHOR_RADIUS)
+                        hi = min(nominal + 360, hint + TRACK_ANCHOR_RADIUS)
+                        if lo < hi:
+                            row.update(a_track_expected=hint, candidate_distance_m=value)
+                            alternate = audio.find(template, lo, hi, deadline, self.cancel)
+                            if audio.gaps != gaps:
+                                raise CaptureGap('电脑追踪录音缓冲中断')
+                            if alternate is not None:
+                                revised = tracked(distance, alternate.sample, b_sample, a0, b0, ratio)
+                                if 0 <= revised <= 26 and plausible_motion(revised, alternate.sample, previous_fix):
+                                    peak, value = alternate, revised
+                                    row.update(a_up=peak.sample, a_score=peak.score)
+                    if not math.isfinite(value) or not 0<=value<=26:
+                        row['reason'] = '追踪测距超出 0–26 m 搜索范围'
+                    elif not plausible_motion(value, peak.sample, previous_fix):
+                        row.update(reason='追踪距离跳变', candidate_distance_m=value)
+                    else:
+                        row.update(valid=True,distance_m=value)
+                        previous_fix = (value, peak.sample)
+                        if bit is not None:
+                            if expected is not None and abs(peak.sample - expected) <= TRACK_ANCHOR_RADIUS:
+                                locked_chirps.add(bit)
+                            local_offsets[bit] = peak.sample - offset
+                    may_skip = bit is not None and not row['valid']
                 self._result(p,log,row,sid)
-                if not row['valid']:
+                if row['valid']:
+                    missed_previous = False
+                elif may_skip and not missed_previous:
+                    missed_previous = True
+                else:
                     break
         except (TimeoutError,ValueError,CaptureGap) as e:
             self._result(p,log,dict(round=r,slot=k,kind='track',valid=False,
@@ -385,3 +489,4 @@ class AnchorServer:
             audio.silence()
             if not p.dead.is_set():
                 p.send('track_end',sid=sid,r=r)
+        return previous_fix

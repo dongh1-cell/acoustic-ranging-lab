@@ -9,6 +9,8 @@ import kotlin.math.*
 
 internal class Sound(ctx: Context, ms: Int, gain: Double, requested: String) {
     private val lock=Object()
+    // Ring buffer holds 8 s of 48 kHz mono PCM (ShortArray), large enough that
+    // a 6.14 s tracking burst fits entirely without wrapping past the read cursor.
     private val ring=ShortArray(FS*8)
     private var end=0L
     @Volatile private var alive=true
@@ -20,6 +22,7 @@ internal class Sound(ctx: Context, ms: Int, gain: Double, requested: String) {
     val fastDown=Chirp(8,false)
     val sync=Chirp(16,true,2800.0,3800.0)
     val sourceName: String
+    val recordingBufferFrames: Int
     private val record: AudioRecord
     private val track: AudioTrack
     private val thread: Thread
@@ -27,6 +30,8 @@ internal class Sound(ctx: Context, ms: Int, gain: Double, requested: String) {
     init {
         val service=ctx.getSystemService(Context.AUDIO_SERVICE) as AudioManager
         val raw=service.getProperty(AudioManager.PROPERTY_SUPPORT_AUDIO_SOURCE_UNPROCESSED)=="true"
+        // Source priority: UNPROCESSED (raw ADC, no AGC/noise suppression) is best for
+        // acoustic ranging; fall back to VOICE_RECOGNITION (echo-cancel disabled) then MIC.
         val sources=when(requested) {
             "mic" -> listOf(MediaRecorder.AudioSource.MIC)
             "voice" -> listOf(MediaRecorder.AudioSource.VOICE_RECOGNITION)
@@ -50,9 +55,17 @@ internal class Sound(ctx: Context, ms: Int, gain: Double, requested: String) {
         }
         record=input?:error("手机麦克风初始化失败，请检查权限或切换录音源")
         sourceName=source
+        recordingBufferFrames = record.bufferSizeInFrames
+        // A read stall longer than 75 % of the AudioRecord buffer means samples were
+        // dropped before we could read them; count it as a gap so the protocol can
+        // detect the discontinuity and re-acquire an absolute fix.
+        val readGapLimitMs = min(180.0, .75 * recordingBufferFrames * 1000 / FS)
         var player: AudioTrack?=null
         try {
             val data=down.waveform(gain)
+            // Static mode AudioTrack: the reply waveform is loaded once and replayed
+            // via reloadStaticData()+play() on every measurement round.  This avoids
+            // streaming latency jitter that would add noise to the b_down timestamp.
             val output=AudioTrack.Builder().setAudioAttributes(AudioAttributes.Builder()
                 .setUsage(AudioAttributes.USAGE_MEDIA).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
                 .setAudioFormat(AudioFormat.Builder().setSampleRate(FS).setEncoding(AudioFormat.ENCODING_PCM_16BIT)
@@ -77,7 +90,8 @@ internal class Sound(ctx: Context, ms: Int, gain: Double, requested: String) {
                     val n=record.read(samples,0,samples.size,AudioRecord.READ_BLOCKING)
                     if (n<=0) { if (alive) error("手机录音错误 $n"); break }
                     val now=SystemClock.elapsedRealtime()
-                    if(now-last>180) gaps++
+                    // A long read stall can exhaust the AudioRecord buffer.
+                    if (now-last > readGapLimitMs) gaps++
                     last=now
                     synchronized(lock) {
                         val pos=(end%ring.size).toInt()
@@ -108,12 +122,12 @@ internal class Sound(ctx: Context, ms: Int, gain: Double, requested: String) {
             if (!alive || !active()) throw CancellationException()
             check(failure.isEmpty()){failure}
             val available=synchronized(lock) {
-                if(end<cursor+template.n+112) lock.wait(8)
+                if(end<cursor+template.n+PEAK_LOOKAHEAD+12) lock.wait(8)
                 end
             }
-            val stop=min(high+6,available-template.n-100)
+            val stop=min(high+6,available-template.n-PEAK_LOOKAHEAD)
             if(stop<cursor+3) continue
-            val peak=template.detect(slice(cursor,stop+template.n+100),cursor)
+            val peak=template.detect(slice(cursor,stop+template.n+PEAK_LOOKAHEAD),cursor)
             if(peak!=null && peak.sample>=low && peak.sample<=min(high,stop)) return peak
             if(stop>high) break
             cursor=max(cursor+1,stop-8)
